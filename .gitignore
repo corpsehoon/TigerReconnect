@@ -1,0 +1,14 @@
+# Xcode / build artifacts
+build/
+DerivedData/
+dist/
+*.xcuserstate
+xcuserdata/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# macOS
+.DS_Store
