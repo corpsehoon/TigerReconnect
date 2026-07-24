@@ -9,5 +9,6 @@ enum AppLogger {
     static let supervisor = Logger(subsystem: subsystem, category: "Supervisor")
     static let launcher = Logger(subsystem: subsystem, category: "Launcher")
     static let network = Logger(subsystem: subsystem, category: "Network")
+    static let vpn = Logger(subsystem: subsystem, category: "VPN")
     static let config = Logger(subsystem: subsystem, category: "Config")
 }

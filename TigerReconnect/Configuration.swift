@@ -5,7 +5,7 @@ struct ServerConfig: Codable, Identifiable, Equatable, Hashable {
     var id: UUID
     var name: String
     var host: String
-    /// Absolute TCP port (e.g. 5901 for display :1, or 1111).
+    /// Absolute TCP port (e.g. 5901 for display :1, or 6101).
     var port: Int
     var passwordFile: String
 
@@ -35,13 +35,12 @@ struct ServerConfig: Codable, Identifiable, Equatable, Hashable {
         if let port = try container.decodeIfPresent(Int.self, forKey: .port) {
             self.port = port
         } else if let display = try container.decodeIfPresent(Int.self, forKey: .display) {
-            // Migrate legacy display number → absolute port.
             self.port = 5900 + display
         } else {
             self.port = 5901
         }
         passwordFile = try container.decodeIfPresent(String.self, forKey: .passwordFile)
-            ?? "~/.config/tigervnc/passwd"
+            ?? "~/.vnc/passwd"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -67,29 +66,50 @@ struct ServerConfig: Codable, Identifiable, Equatable, Hashable {
     }
 }
 
+/// Optional VPN reachability probe target.
+struct VPNCheckConfig: Codable, Equatable {
+    var enabled: Bool
+    var host: String
+    var port: Int
+
+    init(enabled: Bool = false, host: String = "10.20.30.1", port: Int = 443) {
+        self.enabled = enabled
+        self.host = host
+        self.port = port
+    }
+}
+
 /// Persistent application configuration stored as JSON.
 struct AppConfiguration: Codable, Equatable {
     var servers: [ServerConfig]
-    /// Base reconnect interval in seconds (used when backoff is disabled / first retry).
     var retryInterval: TimeInterval
-    /// When true, retry interval doubles up to `maxRetryInterval`.
     var useBackoff: Bool
     var maxRetryInterval: TimeInterval
-    /// Index into `servers` for the currently active server.
     var activeServerIndex: Int
+    var autoReconnect: Bool
+    var vpnCheck: VPNCheckConfig
+
+    enum CodingKeys: String, CodingKey {
+        case servers, retryInterval, useBackoff, maxRetryInterval
+        case activeServerIndex, autoReconnect, vpnCheck
+    }
 
     init(
         servers: [ServerConfig] = [ServerConfig()],
         retryInterval: TimeInterval = 15,
         useBackoff: Bool = true,
         maxRetryInterval: TimeInterval = 60,
-        activeServerIndex: Int = 0
+        activeServerIndex: Int = 0,
+        autoReconnect: Bool = true,
+        vpnCheck: VPNCheckConfig = VPNCheckConfig()
     ) {
         self.servers = servers
         self.retryInterval = retryInterval
         self.useBackoff = useBackoff
         self.maxRetryInterval = maxRetryInterval
         self.activeServerIndex = activeServerIndex
+        self.autoReconnect = autoReconnect
+        self.vpnCheck = vpnCheck
     }
 
     init(from decoder: Decoder) throws {
@@ -99,6 +119,8 @@ struct AppConfiguration: Codable, Equatable {
         useBackoff = try container.decodeIfPresent(Bool.self, forKey: .useBackoff) ?? true
         maxRetryInterval = try container.decodeIfPresent(TimeInterval.self, forKey: .maxRetryInterval) ?? 60
         activeServerIndex = try container.decodeIfPresent(Int.self, forKey: .activeServerIndex) ?? 0
+        autoReconnect = try container.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? true
+        vpnCheck = try container.decodeIfPresent(VPNCheckConfig.self, forKey: .vpnCheck) ?? VPNCheckConfig()
     }
 
     var activeServer: ServerConfig? {

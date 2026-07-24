@@ -2,27 +2,28 @@ import AppKit
 import Foundation
 import Observation
 
-/// High-level connection lifecycle for a supervised TigerVNC session.
+/// Connection lifecycle for a supervised TigerVNC session.
 enum SupervisorState: String, Sendable {
     case stopped
     case connecting
     case connected
-    case waiting
+    case waitingNetwork
+    case waitingVPN
+    case waitingServer
+
+    var isWaiting: Bool {
+        switch self {
+        case .waitingNetwork, .waitingVPN, .waitingServer: true
+        default: false
+        }
+    }
 }
 
-/// Supervises TigerVNC Viewer: launch, drop detection, and auto-reconnect.
-///
-/// Reconnects sparingly: no VNC-port TCP probes (those cause server lockouts),
-/// and exponential backoff after drops / quick auth failures.
-///
-/// Use **Disconnect** / **Quit TigerReconnect** to stop. Closing TigerVNC while
-/// the network path is still up is treated as an intentional stop.
+/// Supervises TigerVNC: path → server TCP → optional VPN → launch/adopt, with backoff.
 @MainActor
 @Observable
 final class VNCSupervisor {
-    /// Exits faster than this after launch are treated as auth/lockout failures.
     private static let quickFailureThreshold: TimeInterval = 8
-    /// Extra cool-down so VNC “Too many security failures” can clear.
     private static let lockoutCoolDown: TimeInterval = 20
 
     private(set) var state: SupervisorState = .stopped
@@ -32,6 +33,7 @@ final class VNCSupervisor {
 
     private let launcher = TigerLauncher()
     private let network = NetworkMonitor()
+    private let vpn = VPNMonitor()
     private let configStore: ConfigurationStore
 
     private var retryTask: Task<Void, Never>?
@@ -66,14 +68,17 @@ final class VNCSupervisor {
         lastError = nil
         guard configuration.activeServer != nil else {
             lastError = "No server configured."
-            state = .stopped
-            statusDetail = lastError ?? ""
+            transition(to: .stopped, detail: lastError ?? "")
             return
         }
 
         network.start()
-        guard let server = configuration.activeServer else { return }
-        attemptLaunch(server: server)
+        Task {
+            await self.evaluateConnection(manual: true)
+            if self.state.isWaiting {
+                self.scheduleRetry()
+            }
+        }
     }
 
     func disconnect() {
@@ -90,13 +95,18 @@ final class VNCSupervisor {
         sessionHadNetworkFailure = false
         cancelRetry()
         lastError = nil
-        guard let server = configuration.activeServer else { return }
+        guard configuration.activeServer != nil else { return }
 
         if launcher.isRunning {
             launcher.terminate(notify: false)
         }
         network.start()
-        attemptLaunch(server: server)
+        Task {
+            await self.evaluateConnection(manual: true)
+            if self.state.isWaiting {
+                self.scheduleRetry()
+            }
+        }
     }
 
     func updateConfiguration(_ config: AppConfiguration) {
@@ -106,15 +116,81 @@ final class VNCSupervisor {
 
         if state != .stopped {
             network.start()
-            if state == .waiting {
+            if state.isWaiting, config.autoReconnect {
                 scheduleRetry()
             }
+        }
+    }
+
+    func setAutoReconnect(_ enabled: Bool) {
+        configuration.autoReconnect = enabled
+        configStore.save(configuration)
+        AppLogger.supervisor.info("Auto reconnect=\(enabled, privacy: .public)")
+        if enabled, state.isWaiting, !userRequestedStop {
+            scheduleRetry()
+        } else if !enabled {
+            cancelRetry()
+            if state.isWaiting {
+                statusDetail = "Auto reconnect off — use Reconnect Now"
+            }
+        }
+    }
+
+    func setVPNCheckEnabled(_ enabled: Bool) {
+        configuration.vpnCheck.enabled = enabled
+        configStore.save(configuration)
+        AppLogger.vpn.info("VPN check enabled=\(enabled, privacy: .public)")
+        if state.isWaiting, configuration.autoReconnect, !userRequestedStop {
+            scheduleRetry()
         }
     }
 
     func quitSupervisor() {
         disconnect()
         removeSleepWakeObservers()
+    }
+
+    // MARK: - Evaluation (connection strategy)
+
+    /// Implements: path → server TCP → optional VPN → launch.
+    private func evaluateConnection(manual: Bool) async {
+        guard !userRequestedStop else { return }
+        guard let server = configuration.activeServer else {
+            transition(to: .stopped, detail: "No server configured")
+            return
+        }
+
+        if !manual && !configuration.autoReconnect {
+            statusDetail = "Auto reconnect off — use Reconnect Now"
+            AppLogger.supervisor.info("Skipping auto evaluate (autoReconnect off)")
+            return
+        }
+
+        if !network.isPathSatisfied {
+            enterWaiting(.waitingNetwork, detail: "Waiting for network…")
+            return
+        }
+
+        transition(to: .connecting, detail: "Checking server \(server.hostDisplayArgument)…")
+        let serverUp = await TCPProbe.isReachable(host: server.host, port: server.tcpPort)
+        AppLogger.network.info(
+            "Server \(server.host, privacy: .public):\(server.port, privacy: .public) reachable=\(serverUp, privacy: .public)"
+        )
+
+        if serverUp {
+            await attemptLaunch(server: server)
+            return
+        }
+
+        if configuration.vpnCheck.enabled {
+            let vpnUp = await vpn.isAvailable(config: configuration.vpnCheck)
+            if !vpnUp {
+                enterWaiting(.waitingVPN, detail: "Waiting for VPN…")
+                return
+            }
+        }
+
+        enterWaiting(.waitingServer, detail: "Waiting for server \(server.hostDisplayArgument)…")
     }
 
     // MARK: - State transitions
@@ -125,19 +201,23 @@ final class VNCSupervisor {
         AppLogger.supervisor.info("State → \(newState.rawValue, privacy: .public): \(detail, privacy: .public)")
     }
 
-    private func attemptLaunch(server: ServerConfig) {
+    private func enterWaiting(_ waiting: SupervisorState, detail: String) {
+        transition(to: waiting, detail: detail)
+    }
+
+    private func attemptLaunch(server: ServerConfig) async {
         transition(to: .connecting, detail: "Connecting to \(server.hostDisplayArgument)…")
         do {
-            try launcher.launch(server: server)
+            try await launcher.launchOrAdopt(server: server)
             launchDate = Date()
-            // Reset backoff only after a successful *stable* session; keep current until then.
             sessionHadNetworkFailure = false
+            currentBackoff = max(configuration.retryInterval, 10)
             transition(to: .connected, detail: "Connected to \(server.name)")
         } catch {
             lastError = error.localizedDescription
             AppLogger.supervisor.error("Launch failed: \(error.localizedDescription, privacy: .public)")
             applyLockoutBackoff()
-            enterWaiting(reason: error.localizedDescription)
+            enterWaiting(.waitingServer, detail: error.localizedDescription)
         }
     }
 
@@ -147,7 +227,7 @@ final class VNCSupervisor {
             return
         }
 
-        if state == .waiting {
+        if state.isWaiting {
             AppLogger.supervisor.info("TigerVNC exited while waiting (status \(status, privacy: .public))")
             return
         }
@@ -157,23 +237,23 @@ final class VNCSupervisor {
             "Unexpected TigerVNC exit (status \(status, privacy: .public), lived \(Int(lived), privacy: .public)s)"
         )
 
-        // Auth lockout / bad password: viewer dies almost immediately.
         if lived < Self.quickFailureThreshold {
             applyLockoutBackoff()
-            enterWaiting(reason: "Connection failed quickly — cooling down before retry")
+            enterWaiting(.waitingServer, detail: "Connection failed quickly — cooling down")
+            scheduleRetry()
             return
         }
 
-        // Path still up and no prior network loss → user closed the viewer.
         if !sessionHadNetworkFailure && network.isPathSatisfied {
-            AppLogger.supervisor.info("Path healthy after long-lived exit → treating as user close")
+            AppLogger.supervisor.info("Path healthy after long-lived exit → user close")
             userRequestedStop = true
             cancelRetry()
             transition(to: .stopped, detail: "TigerVNC closed by user")
             return
         }
 
-        enterWaiting(reason: "Connection lost — will reconnect")
+        enterWaiting(.waitingServer, detail: "Connection lost — will reconnect")
+        scheduleRetry()
     }
 
     private func handlePathChanged(_ satisfied: Bool) {
@@ -183,15 +263,15 @@ final class VNCSupervisor {
             switch state {
             case .connected, .connecting:
                 handleNetworkLostWhileConnected()
-            case .waiting, .stopped:
+            case .waitingServer, .waitingVPN:
+                enterWaiting(.waitingNetwork, detail: "Waiting for network…")
+            case .waitingNetwork, .stopped:
                 break
             }
             return
         }
 
-        // Path restored: do not launch immediately — let backoff timer fire
-        // so we do not hammer the VNC server.
-        if state == .waiting, retryTask == nil {
+        if state.isWaiting, configuration.autoReconnect, retryTask == nil {
             scheduleRetry()
         }
     }
@@ -201,11 +281,7 @@ final class VNCSupervisor {
         AppLogger.supervisor.warning("Network path lost — terminating viewer for reconnect")
         launcher.terminate(notify: false)
         currentBackoff = max(configuration.retryInterval, 10)
-        enterWaiting(reason: "Network lost — waiting to reconnect")
-    }
-
-    private func enterWaiting(reason: String) {
-        transition(to: .waiting, detail: reason)
+        enterWaiting(.waitingNetwork, detail: "Network lost — waiting to reconnect")
         scheduleRetry()
     }
 
@@ -214,10 +290,15 @@ final class VNCSupervisor {
     private func scheduleRetry() {
         cancelRetry()
         guard !userRequestedStop else { return }
-        guard let server = configuration.activeServer else { return }
+        guard configuration.autoReconnect else {
+            statusDetail = "\(statusDetail) (auto reconnect off)"
+            return
+        }
+        guard configuration.activeServer != nil else { return }
 
         let interval = currentBackoff
-        statusDetail = "Waiting — retry in \(Int(interval))s"
+        let base = statusDetail.components(separatedBy: " — retry").first ?? statusDetail
+        statusDetail = "\(base) — retry in \(Int(interval))s"
         AppLogger.supervisor.info("Scheduling retry in \(interval, privacy: .public)s")
 
         retryTask = Task { [weak self] in
@@ -228,15 +309,19 @@ final class VNCSupervisor {
             }
             guard let self, !Task.isCancelled, !self.userRequestedStop else { return }
 
-            // Wait for a usable path; do not TCP-probe the VNC port.
             if !self.network.isPathSatisfied {
-                AppLogger.supervisor.info("Path still down — extending wait")
+                self.enterWaiting(.waitingNetwork, detail: "Waiting for network…")
                 self.advanceBackoff()
                 self.scheduleRetry()
                 return
             }
 
-            self.attemptLaunch(server: server)
+            await self.evaluateConnection(manual: false)
+            guard !Task.isCancelled, !self.userRequestedStop else { return }
+            if self.state.isWaiting {
+                self.advanceBackoff()
+                self.scheduleRetry()
+            }
         }
     }
 
@@ -285,12 +370,12 @@ final class VNCSupervisor {
                 guard !self.userRequestedStop else { return }
 
                 if self.state == .connected {
-                    // Give the interface time to settle, then assume session may be dead.
                     self.sessionHadNetworkFailure = true
                     self.launcher.terminate(notify: false)
                     self.currentBackoff = max(self.configuration.retryInterval, 10)
-                    self.enterWaiting(reason: "Resuming after wake")
-                } else if self.state == .waiting {
+                    self.enterWaiting(.waitingNetwork, detail: "Resuming after wake")
+                    self.scheduleRetry()
+                } else if self.state.isWaiting {
                     self.currentBackoff = max(self.configuration.retryInterval, 10)
                     self.scheduleRetry()
                 }
@@ -300,12 +385,8 @@ final class VNCSupervisor {
 
     private func removeSleepWakeObservers() {
         let workspace = NSWorkspace.shared.notificationCenter
-        if let sleepObserver {
-            workspace.removeObserver(sleepObserver)
-        }
-        if let wakeObserver {
-            workspace.removeObserver(wakeObserver)
-        }
+        if let sleepObserver { workspace.removeObserver(sleepObserver) }
+        if let wakeObserver { workspace.removeObserver(wakeObserver) }
         sleepObserver = nil
         wakeObserver = nil
     }

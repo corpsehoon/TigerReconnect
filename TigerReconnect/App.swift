@@ -6,12 +6,11 @@ struct TigerReconnectApp: App {
     @State private var supervisor = VNCSupervisor()
 
     var body: some Scene {
-        // Opens on launch so ⌘R shows a visible window (menu-bar apps have no Dock icon).
         WindowGroup("TigerReconnect", id: "preferences") {
             PreferencesView(supervisor: supervisor)
         }
         .windowResizability(.contentSize)
-        .defaultSize(width: 460, height: 520)
+        .defaultSize(width: 480, height: 580)
 
         MenuBarExtra {
             MenuBarContent(supervisor: supervisor)
@@ -22,7 +21,6 @@ struct TigerReconnectApp: App {
     }
 }
 
-/// Menu bar status uses emoji — macOS renders SF Symbol colors as template (monochrome).
 private struct MenuBarLabel: View {
     @Bindable var supervisor: VNCSupervisor
 
@@ -35,7 +33,7 @@ private struct MenuBarLabel: View {
         switch supervisor.state {
         case .connected:
             return "🟢"
-        case .connecting, .waiting:
+        case .connecting, .waitingNetwork, .waitingVPN, .waitingServer:
             return "🟡"
         case .stopped:
             return "🔴"
@@ -46,7 +44,9 @@ private struct MenuBarLabel: View {
         switch supervisor.state {
         case .connected: "Connected"
         case .connecting: "Connecting"
-        case .waiting: "Waiting"
+        case .waitingNetwork: "Waiting Network"
+        case .waitingVPN: "Waiting VPN"
+        case .waitingServer: "Waiting Server"
         case .stopped: "Stopped"
         }
     }
@@ -83,6 +83,24 @@ private struct MenuBarContent: View {
 
         Divider()
 
+        Toggle(
+            "Auto Reconnect",
+            isOn: Binding(
+                get: { supervisor.configuration.autoReconnect },
+                set: { supervisor.setAutoReconnect($0) }
+            )
+        )
+
+        Toggle(
+            "Enable VPN Check",
+            isOn: Binding(
+                get: { supervisor.configuration.vpnCheck.enabled },
+                set: { supervisor.setVPNCheckEnabled($0) }
+            )
+        )
+
+        Divider()
+
         Button("Preferences…") {
             NSApp.activate(ignoringOtherApps: true)
             openWindow(id: "preferences")
@@ -102,7 +120,9 @@ private struct MenuBarContent: View {
         switch supervisor.state {
         case .connected: "Connected"
         case .connecting: "Connecting…"
-        case .waiting: "Waiting"
+        case .waitingNetwork: "Waiting Network"
+        case .waitingVPN: "Waiting VPN"
+        case .waitingServer: "Waiting Server"
         case .stopped: "Stopped"
         }
     }

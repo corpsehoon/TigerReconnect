@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Preferences window for server list and reconnect timing.
+/// Preferences window for servers, reconnect timing, and VPN check.
 struct PreferencesView: View {
     @Bindable var supervisor: VNCSupervisor
     @Environment(\.dismiss) private var dismiss
@@ -43,7 +43,16 @@ struct PreferencesView: View {
                 }
             }
 
+            Section("Active Server") {
+                Picker("Connect to", selection: activeServerIndexBinding) {
+                    ForEach(Array(draft.servers.enumerated()), id: \.element.id) { index, server in
+                        Text(server.name).tag(index)
+                    }
+                }
+            }
+
             Section("Reconnect") {
+                Toggle("Auto reconnect", isOn: $draft.autoReconnect)
                 Stepper(value: $draft.retryInterval, in: 10...120, step: 5) {
                     Text("Retry interval: \(Int(draft.retryInterval))s")
                 }
@@ -54,17 +63,18 @@ struct PreferencesView: View {
                 .disabled(!draft.useBackoff)
             }
 
-            Section("Active Server") {
-                Picker("Connect to", selection: activeServerIndexBinding) {
-                    ForEach(Array(draft.servers.enumerated()), id: \.element.id) { index, server in
-                        Text(server.name).tag(index)
-                    }
-                }
+            Section("VPN Check") {
+                Toggle("Enable VPN check", isOn: $draft.vpnCheck.enabled)
+                TextField("VPN host", text: $draft.vpnCheck.host)
+                    .disabled(!draft.vpnCheck.enabled)
+                TextField("VPN port", value: $draft.vpnCheck.port, format: .number)
+                    .disabled(!draft.vpnCheck.enabled)
+                    .help("TCP endpoint that is reachable only when VPN is up")
             }
         }
         .formStyle(.grouped)
         .padding()
-        .frame(width: 460, height: 520)
+        .frame(width: 480, height: 580)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { dismiss() }
@@ -83,7 +93,7 @@ struct PreferencesView: View {
     private func serverEditor(_ server: Binding<ServerConfig>) -> some View {
         TextField("Host", text: server.host)
         TextField("Port", value: server.port, format: .number)
-            .help("TCP port (e.g. 5901 for display :1, or 1111)")
+            .help("TCP port (e.g. 5901 for display :1, or 6101)")
         TextField("Password file", text: server.passwordFile)
             .help("Path to a TigerVNC password file (e.g. ~/.vnc/passwd)")
     }
